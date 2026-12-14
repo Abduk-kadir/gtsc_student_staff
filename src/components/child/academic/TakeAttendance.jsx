@@ -3,15 +3,31 @@ import { Formik, Form, Field, ErrorMessage } from "formik";
 import * as Yup from "yup";
 import { Icon } from "@iconify/react/dist/iconify.js";
 import axios from "axios";
+import { useDispatch, useSelector } from "react-redux";
 import baseURL from "../../../utils/baseUrl";
 import Loader from "../../../helper/Loader";
+import { getStaffData } from "../../../redux/slices/registrationNo";
 import "../../../assets/css/mastercom.css";
 import "../../../assets/css/academicOfflineFeeReport.css";
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+const getTodayDate = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+};
+
+const formatDisplayDate = (isoDate) => {
+  if (!isoDate) return "";
+  const [year, month, day] = isoDate.split("-");
+  if (!year || !month || !day) return isoDate;
+  return `${day}/${month}/${year}`;
+};
 
 const initialValues = {
   class: "",
   division: "",
-  date: "",
+  date: getTodayDate(),
   subject:"",
   staff:"",
 };
@@ -32,27 +48,31 @@ const validationSchema = (isSubjectwise) =>
 const getStudentKey = (student) =>
   student?.id ?? student?.reg_no ?? student?.registration_no;
 
-const pad2 = (n) => String(n).padStart(2, "0");
-
 const getCurrentTime = () => {
   const d = new Date();
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 };
 
-const getTodayDate = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-};
-
 const EMPTY_TIME = "00:00:00";
 
-const buildAttendanceRecord = (student, status, attendanceDate) => ({
+const isPresentInTime = (inTime) =>
+  Boolean(inTime) && inTime !== EMPTY_TIME;
+
+const getStatusFromRecord = (student) =>
+  isPresentInTime(student?.in_time) ? "present" : "absent";
+
+const buildAttendanceRecord = (student, attendanceDate, staffId, inTime) => ({
   reg_no: student?.reg_no,
   attendance_date: attendanceDate || getTodayDate(),
-  in_time: status === "present" ? getCurrentTime() : EMPTY_TIME,
-  out_time: EMPTY_TIME,
-  in_time_notification_flag: 0,
-  out_time_notification_flag: 0,
+  in_time: inTime,
+  out_time:
+    student?.out_time && student.out_time !== EMPTY_TIME
+      ? student.out_time
+      : null,
+  in_time_notification_flag: false,
+  out_time_notification_flag: false,
+  staffid: Number(staffId),
+  ismarkedbymachine: true,
 });
 
 const buildLecturewiseRecord = (
@@ -83,11 +103,23 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
   const [hasSearched, setHasSearched] = useState(false);
   const [attendance, setAttendance] = useState({});
   const [bulkMark, setBulkMark] = useState("");
-  const [attendanceDate, setAttendanceDate] = useState("");
+  const [attendanceDate, setAttendanceDate] = useState(getTodayDate);
   const [lectureSubjectId, setLectureSubjectId] = useState("");
   const [lectureStaffId, setLectureStaffId] = useState("");
   const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState({ type: "", text: "" });
   const formValuesRef = useRef(initialValues);
+  const dateInputRef = useRef(null);
+  const dispatch = useDispatch();
+  const staff = useSelector((state) => state.registrationNo.staff?.data);
+  const loggedInStaffId = staff?.id;
+
+  useEffect(() => {
+    const token = localStorage.getItem("token");
+    if (!loggedInStaffId && token) {
+      dispatch(getStaffData({ token }));
+    }
+  }, [dispatch, loggedInStaffId]);
 
   useEffect(() => {
     const fetchDropdowns = async () => {
@@ -117,7 +149,7 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
         setStaffs(staffRes?.data?.data || []);
       } catch (error) {
         console.error("Failed to fetch subjects", error);
-        alert("Failed to fetch subjects");
+        setMessage({ type: "error", text: "Failed to fetch subjects" });
       }
     };
 
@@ -145,11 +177,12 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
 
       }else{
          res = await axios.get(
-          `${baseURL}/api/parmanent-personal-information`,
+          `${baseURL}/api/in-out-attendance/students`,
           {
             params: {
-              class: values.class,
-              division: values.division,
+              classId: values.class,
+              divisionId: values.division,
+              date: values.date || getTodayDate(),
             },
           }
         );
@@ -157,14 +190,29 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
       }
 
       const list = res?.data?.data || [];
-      setStudents(Array.isArray(list) ? list : []);
-      setAttendance({});
-      setBulkMark("");
+      const studentList = Array.isArray(list) ? list : [];
+      setStudents(studentList);
+
       if (isSubjectwise) {
+        setAttendance({});
+        setBulkMark("");
         setLectureSubjectId(values.subject);
         setLectureStaffId(values.staff);
         setAttendanceDate(values.date);
       } else {
+        const prefilled = {};
+        let allPresent = true;
+        let allAbsent = true;
+        studentList.forEach((s) => {
+          const key = getStudentKey(s);
+          if (key == null) return;
+          const status = getStatusFromRecord(s);
+          prefilled[key] = status;
+          if (status !== "present") allPresent = false;
+          if (status !== "absent") allAbsent = false;
+        });
+        setAttendance(prefilled);
+        setBulkMark(allPresent ? "present" : allAbsent ? "absent" : "");
         setAttendanceDate(values.date || getTodayDate());
       }
     } catch (error) {
@@ -180,6 +228,13 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
     if (key == null) return;
     setAttendance((prev) => ({ ...prev, [key]: status }));
     setBulkMark("");
+    if (!isSubjectwise && status === "absent") {
+      setStudents((prev) =>
+        prev.map((s) =>
+          getStudentKey(s) === key ? { ...s, in_time: null } : s
+        )
+      );
+    }
   };
 
   const handleBulkMark = (status) => {
@@ -190,33 +245,43 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
       if (key != null) next[key] = status;
     });
     setAttendance(next);
+    if (!isSubjectwise && status === "absent") {
+      setStudents((prev) => prev.map((s) => ({ ...s, in_time: null })));
+    }
   };
 
   const handleSaveAttendance = async () => {
     const selectedDate = formValuesRef.current?.date || attendanceDate;
+    setMessage({ type: "", text: "" });
 
     if (isSubjectwise) {
       if (!selectedDate) {
-        alert("Attendance date is required");
+        setMessage({ type: "error", text: "Attendance date is required" });
         return;
       }
       if (!lectureStaffId) {
-        alert("Staff is required");
+        setMessage({ type: "error", text: "Staff is required" });
         return;
       }
       if (!lectureSubjectId) {
-        alert("Subject is required");
+        setMessage({ type: "error", text: "Subject is required" });
         return;
       }
     }
 
+    if (!isSubjectwise && !loggedInStaffId) {
+      setMessage({ type: "error", text: "Staff details not loaded. Please try again." });
+      return;
+    }
+
     const saveDate = selectedDate || getTodayDate();
+    const saveInTime = getCurrentTime();
 
     const payload = students
       .map((s) => {
         const key = getStudentKey(s);
         const status = attendance[key];
-        if (!status) return null;
+        if (status !== "present") return null;
         if (isSubjectwise) {
           return buildLecturewiseRecord(
             s,
@@ -226,23 +291,51 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
             lectureStaffId
           );
         }
-        return buildAttendanceRecord(s, status, saveDate);
+        // Already saved present: keep existing in_time, do not resend
+        if (isPresentInTime(s?.in_time)) return null;
+        return buildAttendanceRecord(s, saveDate, loggedInStaffId, saveInTime);
       })
       .filter((r) => r && r.reg_no != null);
 
-    if (payload.length === 0) return;
+    if (payload.length === 0) {
+      setMessage({ type: "error", text: "Please mark at least one new Present student." });
+      return;
+    }
     try {
       setSaving(true);
       const saveUrl = isSubjectwise
         ? `${baseURL}/api/attendance-lecturewise`
         : `${baseURL}/api/in-out-attendance`;
-      await axios.post(saveUrl, payload);
-      setAttendance({});
-      setBulkMark("");
-      alert(`Attendance saved successfully (${payload.length} records)`);
+      const res = await axios.post(saveUrl, payload);
+      if (!isSubjectwise) {
+        setStudents((prev) =>
+          prev.map((s) => {
+            const key = getStudentKey(s);
+            if (attendance[key] !== "present" || isPresentInTime(s?.in_time)) {
+              return s;
+            }
+            return {
+              ...s,
+              in_time: saveInTime,
+              out_time: s?.out_time && s.out_time !== EMPTY_TIME ? s.out_time : null,
+              staffid: loggedInStaffId,
+              ismarkedbymachine: true,
+            };
+          })
+        );
+      }
+      setMessage({
+        type: "success",
+        text: res?.data?.message || "In/out attendance created",
+      });
     } catch (error) {
       console.error("Save attendance failed:", error);
-      alert("Failed to save attendance. Please try again.");
+      setMessage({
+        type: "error",
+        text:
+          error?.response?.data?.message ||
+          "Failed to save attendance. Please try again.",
+      });
     } finally {
       setSaving(false);
     }
@@ -380,17 +473,40 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
                       Date
                       {isSubjectwise && <span className="text-danger"> *</span>}
                     </label>
-                    <div className="icon-field">
+                    <div className="icon-field" style={{ position: "relative" }}>
                       <span className="icon">
                         <Icon icon="solar:calendar-bold-duotone" width="18" />
                       </span>
-                      <Field
+                      <input
+                        className="form-control"
+                        type="text"
+                        readOnly
+                        value={formatDisplayDate(values.date)}
+                        placeholder="DD/MM/YYYY"
+                        tabIndex={-1}
+                        aria-label="Date"
+                      />
+                      <input
+                        ref={dateInputRef}
                         type="date"
                         name="date"
-                        className="form-control"
+                        value={values.date || getTodayDate()}
                         onChange={(e) => {
-                          setAttendanceDate(e.target.value);
-                          setFieldValue("date", e.target.value);
+                          const next = e.target.value || getTodayDate();
+                          setAttendanceDate(next);
+                          setFieldValue("date", next);
+                        }}
+                        tabIndex={-1}
+                        aria-hidden="true"
+                        style={{
+                          position: "absolute",
+                          inset: 0,
+                          opacity: 0,
+                          cursor: "pointer",
+                          width: "100%",
+                          height: "100%",
+                          border: 0,
+                          zIndex: 2,
                         }}
                       />
                     </div>
@@ -446,7 +562,20 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
               </p>
             ) : (
               <>
-                {saving && <Loader message="Saving attendance..." />}
+                {message.text ? (
+                  <div
+                    className={`alert ${message.type === "success" ? "alert-success" : "alert-danger"} alert-dismissible fade show py-2 mb-3`}
+                    role="alert"
+                  >
+                    {message.text}
+                    <button
+                      type="button"
+                      className="btn-close"
+                      aria-label="Close"
+                      onClick={() => setMessage({ type: "", text: "" })}
+                    />
+                  </div>
+                ) : null}
                 <div className="fee-report-scope table-responsive">
                   <table className="table bordered-table align-middle mb-0">
                     <thead>
@@ -505,7 +634,7 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
                             <td className="fw-medium text-nowrap">
                               {student?.reg_no ?? ""}
                             </td>
-                            <td>{student?.first_name ?? ""}</td>
+                            <td>{student?.name ?? student?.first_name ?? ""}</td>
                             <td>{student?.class ?? student?.class_name ?? ""}</td>
                             {isSubjectwise && <td>{student?.subject_id ?? ""}</td>}
                             <td>
@@ -551,26 +680,19 @@ const TakeAttendance = ({ isSubjectwise = false }) => {
                   </table>
                 </div>
                 <div className="chfi-root d-flex justify-content-end mt-3">
-                  <button
-                    type="button"
-                    className="btn btn-submit"
-                    onClick={handleSaveAttendance}
-                    disabled={
-                      saving || Object.keys(attendance).length === 0
-                    }
-                  >
-                    {saving ? (
-                      <>
-                        <Icon icon="line-md:loading-loop" width="16" />
-                        Saving...
-                      </>
-                    ) : (
-                      <>
-                        <Icon icon="solar:diskette-bold-duotone" width="18" />
-                        Save Attendance
-                      </>
-                    )}
-                  </button>
+                  {saving ? (
+                    <Loader message="Saving attendance..." />
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-submit"
+                      onClick={handleSaveAttendance}
+                      disabled={Object.keys(attendance).length === 0}
+                    >
+                      <Icon icon="solar:diskette-bold-duotone" width="18" />
+                      Save Attendance
+                    </button>
+                  )}
                 </div>
               </>
             )}
